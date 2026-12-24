@@ -64,9 +64,10 @@ int lastBtnState[3] = {HIGH, HIGH, HIGH};
 unsigned long lastBtnTime[3] = {0, 0, 0};
 const unsigned long DEBOUNCE_MS = 50;
 
-// LCD refresh & temporary notice timer
+// LCD refresh, temporary notice timer & live bar tracker
 unsigned long lastLcdUpdate = 0;
 unsigned long lcdNoticeUntil = 0;
+int lastFilledBlocks = 0;
 
 void IRAM_ATTR pulseCounter() {
   int64_t now = esp_timer_get_time();
@@ -162,31 +163,44 @@ void updateLCD() {
   unsigned long now = millis();
   if (now < lcdNoticeUntil) return; // Keep Done/Stopped message visible
 
-  // Pause I2C writes during the final 10 mL before shutoff so relay cutoff is instant
-  float stopAt = max(0.0f, targetMilliLitres - COAST_ML);
-  if (autoDispensing && (stopAt - totalMilliLitres) <= 10.0) return;
-
-  unsigned long refreshInterval = autoDispensing ? 250 : 200;
+  // 40 ms (~25 FPS) while pouring for a smooth petrol-pump counter
+  unsigned long refreshInterval = autoDispensing ? 40 : 200;
   if (now - lastLcdUpdate < refreshInterval) return;
   lastLcdUpdate = now;
+
+  if (autoDispensing) {
+    float stopAt = max(1.0f, targetMilliLitres - COAST_ML);
+    float progress = totalMilliLitres / stopAt;
+    if (progress > 0.99f) progress = 0.99f;
+
+    int displayML = (int)(progress * targetMilliLitres);
+    int pct = (int)(progress * 100.0f);
+    int filled = pct / 10; // 0 to 10 blocks
+
+    // 1. Update ONLY the 4-digit mL counter (col 5, row 0)
+    char buf[5];
+    snprintf(buf, sizeof(buf), "%4d", displayML);
+    lcd.setCursor(5, 0);
+    lcd.print(buf);
+
+    // 2. Append ONLY new '#' blocks as they fill
+    while (lastFilledBlocks < filled) {
+      lcd.setCursor(1 + lastFilledBlocks, 1);
+      lcd.print('#');
+      lastFilledBlocks++;
+    }
+
+    // 3. Update ONLY the 3-digit percentage (col 12, row 1)
+    snprintf(buf, sizeof(buf), "%3d", pct);
+    lcd.setCursor(12, 1);
+    lcd.print(buf);
+    return;
+  }
 
   char line1[17];
   char line2[17];
 
-  if (autoDispensing) {
-    int pct = (targetMilliLitres > 0) ? (int)((totalMilliLitres / targetMilliLitres) * 100.0) : 0;
-    if (pct > 100) pct = 100;
-    int filled = pct / 10; // 0 to 10 blocks
-
-    char bar[11];
-    for (int i = 0; i < 10; i++) {
-      bar[i] = (i < filled) ? '#' : ' ';
-    }
-    bar[10] = '\0';
-
-    snprintf(line1, sizeof(line1), "Pour:%4.0f/%4.0fmL", totalMilliLitres, targetMilliLitres);
-    snprintf(line2, sizeof(line2), "[%s]%3d%%", bar, pct);
-  } else if (pumpState) {
+  if (pumpState) {
     snprintf(line1, sizeof(line1), "Manual Pour ON  ");
     snprintf(line2, sizeof(line2), "%5.1fmL %.2fL/m", totalMilliLitres, flowRateLPM);
   } else {
@@ -235,7 +249,14 @@ void startDispense(float targetML) {
   autoDispensing = true;
   pumpState = true;
   oldTime = millis();
-  lcdNoticeUntil = 0; // Switch LCD immediately to live pouring screen
+  lcdNoticeUntil = 0;
+  lastFilledBlocks = 0;
+
+  // Draw static layout ONCE so live updates only rewrite the digits
+  char l1[17];
+  snprintf(l1, sizeof(l1), "Pour:   0/%4.0fmL", targetMilliLitres);
+  printLcdLine(0, l1);
+  printLcdLine(1, "[          ]  0%");
 
   digitalWrite(relayPin, HIGH);
 }
