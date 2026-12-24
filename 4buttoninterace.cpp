@@ -14,22 +14,32 @@ DNSServer dnsServer;
 WebServer server(80);
 Preferences prefs;
 
-// 16x2 I2C LCD (Change 0x27 to 0x3F if your screen stays blank)
+// 16x2 I2C LCD (change 0x27 to 0x3F if screen stays blank)
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-// Existing Pin definitions
-const int ledPin = 2;
-const int relayPin = 26;
-const int flowSensorPin = 27;
+// Pin definitions
+const int ledPin = 2;          // Built-in blue LED
+const int relayPin = 26;       // HW-482 Relay 'S' pin
+const int flowSensorPin = 27;  // YF-S401 Yellow signal pin
+const int buzzerPin = 25;      // Buzzer signal pin
 
-// Button Pin definitions (wired with 10k pull-up to 3.3V, pressed = LOW)
-const int btn100Pin = 32;
-const int btn200Pin = 33;
-const int btn500Pin = 25;
-const int btnDynPin = 14;
+// 3 Push Buttons (Btn 1 = 100 mL, Btn 2 = 200 mL, Btn 3 = Variable)
+const int btnPins[3] = {32, 33, 14};
 
-// Calibration: YF-S401 outputs ~5880 pulses per 1000 mL
+// Buzzer settings (swap HIGH/LOW if your 3-pin module is Active-LOW)
+const int BUZZER_ON = HIGH;
+const int BUZZER_OFF = LOW;
+
+bool soundEnabled = true;      // Saved persistently in flash
+int beepsRemaining = 0;
+bool buzzerActive = false;
+unsigned long buzzerTimer = 0;
+const unsigned long BEEP_ON_MS = 20;   // Duration of each tick (ms)
+const unsigned long BEEP_OFF_MS = 120; // Pause between ticks (ms)
+
+// Calibration & coast compensation
 const float PULSES_PER_LITER = 5880.0;
+const float COAST_ML = 10.0;   // Stops pump early to compensate for spin-down/drain
 
 volatile unsigned long pulseCount = 0;
 volatile int64_t lastPulseTimeUs = 0;
@@ -41,35 +51,22 @@ bool ledState = false;
 bool pumpState = false;
 bool autoDispensing = false;
 float targetMilliLitres = 0.0;
+float dynamicMilliLitres = 500.0; // Default for 3rd variable button
 
-// Dynamic button settings
-float dynamicMilliLitres = 350.0;
-const float dynPresets[] = {150.0, 250.0, 350.0, 750.0, 1000.0};
-const int numDynPresets = 5;
+int selectedBtn = 0; // 0 = 100mL, 1 = 200mL, 2 = Variable 3rd button
 
 float flowRateLPM = 0.0;
 float totalMilliLitres = 0.0;
 unsigned long oldTime = 0;
 
-// LCD & Button timing
+// Button debounce for 3 buttons
+int lastBtnState[3] = {HIGH, HIGH, HIGH};
+unsigned long lastBtnTime[3] = {0, 0, 0};
+const unsigned long DEBOUNCE_MS = 50;
+
+// LCD refresh & temporary notice timer
 unsigned long lastLcdUpdate = 0;
 unsigned long lcdNoticeUntil = 0;
-String noticeLine1 = "";
-String noticeLine2 = "";
-
-// Debounce & long-press tracking
-const unsigned long DEBOUNCE_MS = 50;
-const unsigned long LONG_PRESS_MS = 1000;
-
-int lastFixedState[3] = {HIGH, HIGH, HIGH};
-unsigned long lastFixedTime[3] = {0, 0, 0};
-const int fixedPins[3] = {btn100Pin, btn200Pin, btn500Pin};
-const float fixedAmounts[3] = {100.0, 200.0, 500.0};
-
-bool dynPressed = false;
-bool dynLongHandled = false;
-unsigned long dynPressStart = 0;
-unsigned long lastDynBounce = 0;
 
 void IRAM_ATTR pulseCounter() {
   int64_t now = esp_timer_get_time();
@@ -79,38 +76,131 @@ void IRAM_ATTR pulseCounter() {
   }
 }
 
-void showLcdNotice(String line1, String line2, unsigned long durationMs = 2000) {
-  noticeLine1 = line1;
-  noticeLine2 = line2;
-  lcdNoticeUntil = millis() + durationMs;
+void playTurboReady() {
+  if (!soundEnabled) return;
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line1.substring(0, 16));
-  lcd.setCursor(0, 1);
-  lcd.print(line2.substring(0, 16));
-}
+  // Notes: D5, F#5, A5, B5, D6, F#6, D6
+  int notes[]     = { 587, 740, 880, 988, 1175, 1480, 1175 };
+  int durations[] = {  85,  85,  90,  95,  110,  180,  400 };
+  const int gap   = 18;
+  const int count = sizeof(notes) / sizeof(notes[0]);
 
-void saveDynamicML(float ml) {
-  if (ml < 10) ml = 10;
-  if (ml > 20000) ml = 20000;
-  dynamicMilliLitres = ml;
-  prefs.begin("dispenser", false);
-  prefs.putFloat("dynML", dynamicMilliLitres);
-  prefs.end();
-}
-
-void cycleDynamicPreset() {
-  int nextIdx = 0;
-  for (int i = 0; i < numDynPresets; i++) {
-    if (dynamicMilliLitres < dynPresets[i] - 1.0) {
-      nextIdx = i;
-      break;
-    }
-    if (i == numDynPresets - 1) nextIdx = 0;
+  for (int i = 0; i < count; i++) {
+    tone(buzzerPin, notes[i], durations[i]);
+    delay(durations[i] + gap);
   }
-  saveDynamicML(dynPresets[nextIdx]);
-  showLcdNotice("Dynamic Btn Set:", String(dynamicMilliLitres, 0) + " mL (Saved)", 2000);
+  noTone(buzzerPin);
+
+  // Reset pin cleanly for digitalWrite ticks
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, BUZZER_OFF);
+}
+
+void playPourDone() {
+  if (!soundEnabled) return;
+
+  // Classic Appliance Done: F#5, A5, D6, F#6
+  int notes[]     = { 740, 880, 1175, 1480 };
+  int durations[] = {  80,  80,  100,  360 };
+  const int gap   = 20;
+  const int count = sizeof(notes) / sizeof(notes[0]);
+
+  for (int i = 0; i < count; i++) {
+    tone(buzzerPin, notes[i], durations[i]);
+    delay(durations[i] + gap);
+  }
+  noTone(buzzerPin);
+
+  // Reset pin cleanly for digitalWrite button ticks
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, BUZZER_OFF);
+}
+
+void triggerBuzzer(int count) {
+  if (!soundEnabled || count <= 0) return;
+  beepsRemaining = count;
+  buzzerActive = true;
+  buzzerTimer = millis();
+  digitalWrite(buzzerPin, BUZZER_ON);
+}
+
+void updateBuzzer() {
+  if (beepsRemaining <= 0 && !buzzerActive) return;
+
+  unsigned long now = millis();
+  if (buzzerActive) {
+    if (now - buzzerTimer >= BEEP_ON_MS) {
+      digitalWrite(buzzerPin, BUZZER_OFF);
+      buzzerActive = false;
+      beepsRemaining--;
+      buzzerTimer = now;
+    }
+  } else if (beepsRemaining > 0) {
+    if (now - buzzerTimer >= BEEP_OFF_MS) {
+      digitalWrite(buzzerPin, BUZZER_ON);
+      buzzerActive = true;
+      buzzerTimer = now;
+    }
+  }
+}
+
+void printLcdLine(int row, const char* text) {
+  lcd.setCursor(0, row);
+  int len = strlen(text);
+  for (int i = 0; i < 16; i++) {
+    lcd.print(i < len ? text[i] : ' ');
+  }
+}
+
+void showLcdNotice(const char* line1, const char* line2, unsigned long durationMs = 2500) {
+  lcdNoticeUntil = millis() + durationMs;
+  printLcdLine(0, line1);
+  printLcdLine(1, line2);
+}
+
+void updateLCD() {
+  unsigned long now = millis();
+  if (now < lcdNoticeUntil) return; // Keep Done/Stopped message visible
+
+  // Pause I2C writes during the final 10 mL before shutoff so relay cutoff is instant
+  float stopAt = max(0.0f, targetMilliLitres - COAST_ML);
+  if (autoDispensing && (stopAt - totalMilliLitres) <= 10.0) return;
+
+  unsigned long refreshInterval = autoDispensing ? 250 : 200;
+  if (now - lastLcdUpdate < refreshInterval) return;
+  lastLcdUpdate = now;
+
+  char line1[17];
+  char line2[17];
+
+  if (autoDispensing) {
+    int pct = (targetMilliLitres > 0) ? (int)((totalMilliLitres / targetMilliLitres) * 100.0) : 0;
+    if (pct > 100) pct = 100;
+    int filled = pct / 10; // 0 to 10 blocks
+
+    char bar[11];
+    for (int i = 0; i < 10; i++) {
+      bar[i] = (i < filled) ? '#' : ' ';
+    }
+    bar[10] = '\0';
+
+    snprintf(line1, sizeof(line1), "Pour:%4.0f/%4.0fmL", totalMilliLitres, targetMilliLitres);
+    snprintf(line2, sizeof(line2), "[%s]%3d%%", bar, pct);
+  } else if (pumpState) {
+    snprintf(line1, sizeof(line1), "Manual Pour ON  ");
+    snprintf(line2, sizeof(line2), "%5.1fmL %.2fL/m", totalMilliLitres, flowRateLPM);
+  } else {
+    // Idle view: 3 buttons with '*' on the selected one
+    char s0 = (selectedBtn == 0) ? '*' : ' ';
+    char s1 = (selectedBtn == 1) ? '*' : ' ';
+    char s2 = (selectedBtn == 2) ? '*' : ' ';
+
+    snprintf(line1, sizeof(line1), "%c100 %c200 %c%.0f", s0, s1, s2, dynamicMilliLitres);
+    snprintf(line2, sizeof(line2), "Ready  Last:%3.0fm", totalMilliLitres);
+  }
+
+  printLcdLine(0, line1);
+  printLcdLine(1, line2);
 }
 
 void stopPump(bool userStopped = false) {
@@ -120,7 +210,13 @@ void stopPump(bool userStopped = false) {
   digitalWrite(relayPin, LOW);
 
   if (wasRunning && userStopped) {
-    showLcdNotice("Stopped by User", "Poured: " + String(totalMilliLitres, 1) + "mL", 2000);
+    delay(25);        // Let relay-off EMI spike settle
+    lcd.init();       // Self-heal LCD if relay click scrambled it
+    lcd.backlight();
+
+    char l2[17];
+    snprintf(l2, sizeof(l2), "Poured: %.1f mL", totalMilliLitres);
+    showLcdNotice("STOPPED BY USER", l2, 2500);
   }
 }
 
@@ -139,82 +235,37 @@ void startDispense(float targetML) {
   autoDispensing = true;
   pumpState = true;
   oldTime = millis();
-  lcdNoticeUntil = 0; // Clear any temporary notice immediately
+  lcdNoticeUntil = 0; // Switch LCD immediately to live pouring screen
 
   digitalWrite(relayPin, HIGH);
 }
 
-void updateLCD() {
-  unsigned long now = millis();
-  if (now < lcdNoticeUntil) return;           // Keep temporary message on screen
-  if (now - lastLcdUpdate < 250) return;      // Refresh 4x per second
-  lastLcdUpdate = now;
-
-  char line1[17];
-  char line2[17];
-
-  if (autoDispensing) {
-    int pct = (targetMilliLitres > 0) ? (int)((totalMilliLitres / targetMilliLitres) * 100.0) : 0;
-    if (pct > 100) pct = 100;
-    snprintf(line1, sizeof(line1), "Pour:%4.0f/%4.0fmL", totalMilliLitres, targetMilliLitres);
-    snprintf(line2, sizeof(line2), "%.2f L/m   %3d%%", flowRateLPM, pct);
-  } else if (pumpState) {
-    snprintf(line1, sizeof(line1), "Manual Pour ON  ");
-    snprintf(line2, sizeof(line2), "%.1fmL %.2fL/m", totalMilliLitres, flowRateLPM);
-  } else {
-    snprintf(line1, sizeof(line1), "Ready Dyn:%4.0fm", dynamicMilliLitres);
-    snprintf(line2, sizeof(line2), "Last:%6.1f mL  ", totalMilliLitres);
-  }
-
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  // Pad remaining characters with spaces to avoid leftover digits
-  for (int i = strlen(line1); i < 16; i++) lcd.print(' ');
-
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-  for (int i = strlen(line2); i < 16; i++) lcd.print(' ');
-}
-
 void handleButtons() {
   unsigned long now = millis();
+  float amounts[3] = {100.0, 200.0, dynamicMilliLitres};
 
-  // 1. Check the 3 fixed preset buttons (100, 200, 500 mL)
   for (int i = 0; i < 3; i++) {
-    int reading = digitalRead(fixedPins[i]);
-    if (reading == LOW && lastFixedState[i] == HIGH && (now - lastFixedTime[i] > DEBOUNCE_MS)) {
-      lastFixedTime[i] = now;
-      if (pumpState) {
-        stopPump(true); // Any button acts as emergency stop while pouring
-      } else {
-        startDispense(fixedAmounts[i]);
-      }
-    }
-    lastFixedState[i] = reading;
-  }
+    int reading = digitalRead(btnPins[i]);
 
-  // 2. Check the 4th Dynamic button (short press = pour, long press = cycle value)
-  int dynReading = digitalRead(btnDynPin);
-  if (dynReading == LOW && !dynPressed && (now - lastDynBounce > DEBOUNCE_MS)) {
-    dynPressed = true;
-    dynLongHandled = false;
-    dynPressStart = now;
-    lastDynBounce = now;
-  } else if (dynReading == LOW && dynPressed && !dynLongHandled) {
-    if (!pumpState && (now - dynPressStart >= LONG_PRESS_MS)) {
-      dynLongHandled = true;
-      cycleDynamicPreset();
-    }
-  } else if (dynReading == HIGH && dynPressed && (now - lastDynBounce > DEBOUNCE_MS)) {
-    dynPressed = false;
-    lastDynBounce = now;
-    if (!dynLongHandled) {
+    if (reading == LOW && lastBtnState[i] == HIGH && (now - lastBtnTime[i] > DEBOUNCE_MS)) {
+      lastBtnTime[i] = now;
+      triggerBuzzer(1); // Single tick on button press (skipped if muted)
+
       if (pumpState) {
         stopPump(true);
+        Serial.println("Button pressed: Pump STOPPED");
       } else {
-        startDispense(dynamicMilliLitres);
+        selectedBtn = i;
+        startDispense(amounts[i]);
+        Serial.print("Button ");
+        Serial.print(i + 1);
+        Serial.print(" pressed: Dispensing ");
+        Serial.print(amounts[i]);
+        Serial.println(" mL");
       }
     }
+
+    lastBtnState[i] = reading;
   }
 }
 
@@ -240,7 +291,6 @@ String getHTML() {
   html += "    document.getElementById('vol').innerText = data.vol + ' mL';";
   html += "    document.getElementById('target').innerText = data.target;";
   html += "    document.getElementById('pstatus').innerText = data.pump;";
-  html += "    document.getElementById('dynval').innerText = data.dyn + ' mL';";
   html += "  });";
   html += "}, 500);";
   html += "</script></head><body>";
@@ -251,8 +301,7 @@ String getHTML() {
   html += "<h2>Auto Dispense</h2>";
   html += "<a href='/dispense?ml=100'><button class='btn preset'>100 mL</button></a>";
   html += "<a href='/dispense?ml=200'><button class='btn preset'>200 mL</button></a>";
-  html += "<a href='/dispense?ml=500'><button class='btn preset'>500 mL</button></a>";
-  html += "<br><a href='/dispense?ml=" + String(dynamicMilliLitres, 0) + "'><button class='btn dyn'>Dynamic: <span id='dynval'>" + String(dynamicMilliLitres, 0) + " mL</span></button></a>";
+  html += "<a href='/dispense?ml=" + String(dynamicMilliLitres, 0) + "'><button class='btn dyn'>" + String(dynamicMilliLitres, 0) + " mL (Btn 3)</button></a>";
 
   html += "<form action='/dispense' method='GET' style='margin-top: 15px;'>";
   html += "<input type='number' name='ml' step='10' min='10' max='20000' placeholder='e.g. 350' required> mL ";
@@ -262,12 +311,17 @@ String getHTML() {
   html += "</div>";
 
   html += "<div class='card'>";
-  html += "<h2>Set Dynamic Button (Btn 4)</h2>";
+  html += "<h2>Set 3rd Button (Variable)</h2>";
   html += "<form action='/setdynamic' method='GET'>";
-  html += "<input type='number' name='ml' step='10' min='10' max='20000' value='" + String(dynamicMilliLitres, 0) + "' required> mL ";
+  html += "<input type='number' name='ml' step='10' min='10' max='9999' value='" + String(dynamicMilliLitres, 0) + "' required> mL ";
   html += "<button type='submit' class='btn dyn'>SAVE</button>";
-  html += "</form>";
-  html += "<p style='color:#aaa; font-size:13px;'>Tip: Long-press Button 4 on the device to cycle presets.</p>";
+  html += "</form></div>";
+
+  html += "<div class='card'>";
+  html += "<h2>Buzzer Sound (GPIO 25)</h2>";
+  html += "<p>Status: <strong>" + String(soundEnabled ? "ON" : "MUTED") + "</strong></p>";
+  html += "<a href='/soundon'><button class='btn on'>SOUND ON</button></a>";
+  html += "<a href='/soundoff'><button class='btn off'>MUTE</button></a>";
   html += "</div>";
 
   html += "<div class='card'>";
@@ -300,7 +354,12 @@ void handleRoot() { server.send(200, "text/html", getHTML()); }
 void handleDispense() {
   if (server.hasArg("ml")) {
     float requestedML = server.arg("ml").toFloat();
-    if (requestedML > 0) startDispense(requestedML);
+    if (requestedML > 0) {
+      if (abs(requestedML - 100.0) < 0.5) selectedBtn = 0;
+      else if (abs(requestedML - 200.0) < 0.5) selectedBtn = 1;
+      else if (abs(requestedML - dynamicMilliLitres) < 0.5) selectedBtn = 2;
+      startDispense(requestedML);
+    }
   }
   server.sendHeader("Location", "/");
   server.send(303);
@@ -309,11 +368,45 @@ void handleDispense() {
 void handleSetDynamic() {
   if (server.hasArg("ml")) {
     float newML = server.arg("ml").toFloat();
-    if (newML >= 10) {
-      saveDynamicML(newML);
-      showLcdNotice("Web Updated Dyn:", String(dynamicMilliLitres, 0) + " mL (Saved)", 2000);
+    if (newML >= 10 && newML <= 9999) {
+      dynamicMilliLitres = newML;
+      prefs.begin("dispenser", false);
+      prefs.putFloat("dynML", dynamicMilliLitres);
+      prefs.end();
+
+      selectedBtn = 2; // Highlight 3rd button with '*'
+      char l2[17];
+      snprintf(l2, sizeof(l2), "Saved: %.0f mL", dynamicMilliLitres);
+      showLcdNotice("Btn 3 Updated", l2, 2000);
     }
   }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSoundOn() {
+  soundEnabled = true;
+  prefs.begin("dispenser", false);
+  prefs.putBool("soundOn", true);
+  prefs.end();
+
+  triggerBuzzer(1); // Confirmation tick
+  showLcdNotice("Buzzer Sound:", "ENABLED (Saved)", 1500);
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSoundOff() {
+  soundEnabled = false;
+  beepsRemaining = 0;
+  buzzerActive = false;
+  digitalWrite(buzzerPin, BUZZER_OFF);
+
+  prefs.begin("dispenser", false);
+  prefs.putBool("soundOn", false);
+  prefs.end();
+
+  showLcdNotice("Buzzer Sound:", "MUTED (Saved)", 1500);
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -323,8 +416,7 @@ void handleFlowData() {
   json += "\"rate\":\"" + String(flowRateLPM, 2) + "\",";
   json += "\"vol\":\"" + String(totalMilliLitres, 1) + "\",";
   json += "\"target\":\"" + (autoDispensing ? String(targetMilliLitres, 0) + " mL" : "Done / Idle") + "\",";
-  json += "\"pump\":\"" + String(pumpState ? "ON" : "OFF") + "\",";
-  json += "\"dyn\":\"" + String(dynamicMilliLitres, 0) + "\"";
+  json += "\"pump\":\"" + String(pumpState ? "ON" : "OFF") + "\"";
   json += "}";
   server.send(200, "application/json", json);
 }
@@ -348,6 +440,7 @@ void handleLedOff() { ledState = false; digitalWrite(ledPin, LOW);  server.sendH
 void handlePumpOn() {
   autoDispensing = false;
   pumpState = true;
+  lcdNoticeUntil = 0;
   digitalWrite(relayPin, HIGH);
   server.sendHeader("Location", "/");
   server.send(303);
@@ -362,9 +455,9 @@ void handlePumpOff() {
 void setup() {
   Serial.begin(115200);
 
-  // Load saved dynamic button amount from flash
   prefs.begin("dispenser", true);
-  dynamicMilliLitres = prefs.getFloat("dynML", 350.0);
+  dynamicMilliLitres = prefs.getFloat("dynML", 500.0);
+  soundEnabled = prefs.getBool("soundOn", true);
   prefs.end();
 
   pinMode(ledPin, OUTPUT);
@@ -376,19 +469,22 @@ void setup() {
   pinMode(flowSensorPin, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(flowSensorPin), pulseCounter, FALLING);
 
-  // External 10k pull-up resistors are used, INPUT_PULLUP keeps them safe even if unplugged
-  pinMode(btn100Pin, INPUT_PULLUP);
-  pinMode(btn200Pin, INPUT_PULLUP);
-  pinMode(btn500Pin, INPUT_PULLUP);
-  pinMode(btnDynPin, INPUT_PULLUP);
+  for (int i = 0; i < 3; i++) {
+    pinMode(btnPins[i], INPUT_PULLUP);
+  }
 
-  // Initialize 16x2 I2C LCD
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, BUZZER_OFF);
+
+  // Initialize 16x2 I2C LCD at standard 100 kHz
   Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
   showLcdNotice("Water Dispenser", "IP: 192.168.4.1", 2500);
 
-  // Start ESP32 Hotspot
+  // Play startup melody (skipped if muted)
+  playTurboReady();
+
   WiFi.mode(WIFI_AP);
   WiFi.softAP(apSSID, apPass);
   dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
@@ -396,6 +492,8 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/dispense", handleDispense);
   server.on("/setdynamic", handleSetDynamic);
+  server.on("/soundon", handleSoundOn);
+  server.on("/soundoff", handleSoundOff);
   server.on("/flowdata", handleFlowData);
   server.on("/resetflow", handleResetFlow);
   server.on("/on", handleLedOn);
@@ -412,6 +510,7 @@ void loop() {
   dnsServer.processNextRequest();
   server.handleClient();
   handleButtons();
+  updateBuzzer(); // Non-blocking buzzer ticks
 
   noInterrupts();
   unsigned long currentPulses = pulseCount;
@@ -419,10 +518,25 @@ void loop() {
 
   totalMilliLitres = (currentPulses / PULSES_PER_LITER) * 1000.0;
 
-  if (autoDispensing && totalMilliLitres >= targetMilliLitres) {
+  float stopAt = max(0.0f, targetMilliLitres - COAST_ML);
+  if (autoDispensing && totalMilliLitres >= stopAt) {
     stopPump(false);
-    showLcdNotice("Done! Dispensed:", String(totalMilliLitres, 1) + " mL", 2500);
-    Serial.print("Target reached! Stopped at: ");
+    delay(25);        // Let relay-off EMI spike settle
+    lcd.init();       // Self-heal LCD if relay click scrambled it
+    lcd.backlight();
+
+    // Snap the LCD to 100% while the melody plays
+    char l1[17];
+    snprintf(l1, sizeof(l1), "Pour:%4.0f/%4.0fmL", targetMilliLitres, targetMilliLitres);
+    printLcdLine(0, l1);
+    printLcdLine(1, "[##########]100%");
+
+    playPourDone(); // Melody plays while user sees the full 100% bar
+
+    snprintf(l1, sizeof(l1), "Done! %.0f mL", targetMilliLitres);
+    showLcdNotice(l1, "Target Reached", 2500);
+
+    Serial.print("Target reached! Stopped pump at: ");
     Serial.print(totalMilliLitres);
     Serial.println(" mL");
   }
